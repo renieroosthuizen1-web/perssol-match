@@ -2399,6 +2399,9 @@ const DocumentStorage = (() => {
   async function candidateFolder(candidateName, opts){
     if (!isConnected()) throw new Error("not_connected");
     const create = !opts || opts.create !== false;
+    // "." = the connected folder itself — used for CVs kept loose in the
+    // main folder (one file per candidate) rather than in a subfolder.
+    if (candidateName === ".") return rootHandle;
     return rootHandle.getDirectoryHandle(sanitizeName(candidateName), { create });
   }
 
@@ -2561,6 +2564,7 @@ async function fileCandidateDocument(candidateName, file, label){
     each document records its own saved_candidate_folder — this only
     changes where *new* documents are filed from here on. */
 async function candidateDocumentFolderName(candidate){
+  if (((candidate && candidate.documents) || []).some(d => d && d.saved_candidate_folder === ".")) return ".";
   try {
     const all = await Store.list("candidates");
     const name = (candidate.full_name || "").trim().toLowerCase();
@@ -4864,6 +4868,10 @@ async function renderCandidateFolderModal(c){
   const folderName = (c.documents || []).find(d => d.saved_candidate_folder)?.saved_candidate_folder || await candidateDocumentFolderName(c);
   let files = [];
   try { files = await DocumentStorage.listFiles(folderName); } catch (e){ files = []; }
+  if (folderName === "."){
+    const mine = new Set((c.documents || []).map(d => d.saved_filename || d.filename));
+    files = files.filter(f => mine.has(f));
+  }
   const rows = files.length
     ? files.slice().sort().map(f => `
         <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--line);">
@@ -7082,14 +7090,14 @@ function renderStorageStatusBlock(){
         <button class="btn" onclick="changeStorageFolder()">Change folder</button>
         <button class="btn danger" style="margin-left:8px;" onclick="disconnectStorage()">Disconnect</button>
         <hr style="border:none;border-top:1px solid var(--line);margin:14px 0;"/>
-        <p class="dek" style="margin-bottom:8px;">Already had candidate folders in here before connecting? Each subfolder is treated as one candidate — anyone not already on the Roster gets added, with their CV read automatically if one's inside.</p>
+        <p class="dek" style="margin-bottom:8px;">Every CV file kept directly in this folder becomes its own candidate (PDF, Word, RTF or text), with the CV read automatically and the candidate sorted into Talent Pools and matched to vacancies. A file whose email address or name matches someone already on the Roster is attached to that person instead. Subfolders (like the ones Perssol Match creates per candidate) are still treated as one candidate each.</p>
         <button class="btn" id="import-folder-btn" onclick="runFolderImport()">Import candidates from this folder</button>
         <div id="import-folder-status" class="dek" style="margin-top:8px;"></div>
         <hr style="border:none;border-top:1px solid var(--line);margin:14px 0;"/>
         <label style="display:flex;gap:8px;align-items:flex-start;font-size:13px;cursor:pointer;">
           <input type="checkbox" ${FolderAutoImport.isEnabled() ? "checked" : ""} onchange="FolderAutoImport.setEnabled(this.checked)" style="margin-top:3px;"/>
           <span><strong>Automatically import new candidate folders</strong><br/>
-          <span class="dek">Checks this folder when Perssol Match opens and every 5 minutes while it's open. Any new subfolder becomes a Roster candidate, with the CV inside read automatically — no upload needed. People already on the Roster, or deleted from it, are skipped. This setting applies to this browser only.</span></span>
+          <span class="dek">Checks this folder when Perssol Match opens and every 5 minutes while it's open. Any new CV dropped into it becomes a Roster candidate, read automatically and matched to the right Talent Pools and vacancies — no upload needed. People already on the Roster, or deleted from it, are skipped. This setting applies to this browser only.</span></span>
         </label>
         <div id="auto-import-settings-status" class="dek" style="margin-top:8px;"></div>`;
     }
@@ -7160,8 +7168,12 @@ async function disconnectStorage(){
     into one that's already on file. */
 async function importCandidatesFromDocumentFolder(opts){
   const root = DocumentStorage.getRoot();
-  const onlyFolders = opts && opts.onlyFolders ? opts.onlyFolders : null; // Set of folder names, or null = every folder
-  if (!root) return { created: 0, skippedExisting: 0, skippedDeleted: 0, noReadableFile: 0, errors: 0, importedNames: [], errorDetails: [], handledFolders: [] };
+  // opts.only = { folders: Set, files: Set } limits the scan to those entries
+  // (used by the automatic check); no opts = scan everything.
+  const only = opts && opts.only ? opts.only : null;
+  const onlyFolders = only ? (only.folders || new Set()) : null;
+  const onlyFiles = only ? (only.files || new Set()) : null;
+  if (!root) return { created: 0, attached: 0, skippedExisting: 0, skippedDeleted: 0, noReadableFile: 0, otherFiles: 0, errors: 0, importedNames: [], errorDetails: [], handledFolders: [], handledFiles: [] };
 
   // A folder counts as "already on the Roster" if it matches a candidate's
   // name, the folder the ATS itself files their documents in, or the folder
@@ -7185,6 +7197,8 @@ async function importCandidatesFromDocumentFolder(opts){
   const importedNames = [];
   const errorDetails = []; // { folder, reason } — so failures are diagnosable, not just a count
   const handledFolders = []; // folders that are now dealt with for good (imported, or already on file)
+  const handledFiles = [];   // same, for CV files kept loose in the main folder
+  let attached = 0, otherFiles = 0;
 
   for await (const [entryName, entryHandle] of root.entries()){
     if (entryHandle.kind !== "directory") continue; // ignore stray files sitting at the root itself
@@ -7267,7 +7281,146 @@ async function importCandidatesFromDocumentFolder(opts){
       errorDetails.push({ folder: folderName, reason: `Read the folder OK, but couldn't save the candidate — ${(e && e.message) || (e && e.name) || "unknown error"}. Likely a Firestore connection issue — check you're still signed in and online, then try again.` });
     }
   }
-  return { created, skippedExisting, skippedDeleted, noReadableFile, errors, importedNames, errorDetails, handledFolders };
+  // ---- CV files kept loose in the main folder: one file = one candidate ----
+  const byEmail = new Map(), byName = new Map(), knownRootFiles = new Set();
+  for (const c of existingCandidates){
+    if (c.email) byEmail.set(String(c.email).trim().toLowerCase(), c);
+    if (looksLikePersonName(c.full_name)) byName.set(c.full_name.trim().toLowerCase(), c);
+    for (const d of c.documents || []) if (d && d.saved_candidate_folder === ".") knownRootFiles.add(String(d.saved_filename || d.filename || "").toLowerCase());
+  }
+  for await (const [fname, fhandle] of root.entries()){
+    if (fhandle.kind !== "file") continue;
+    if (onlyFiles && !onlyFiles.has(fname)) continue;
+    if (!isCvLikeFilename(fname)){ otherFiles++; handledFiles.push(fname); continue; }
+    if (knownRootFiles.has(fname.toLowerCase())){ skippedExisting++; handledFiles.push(fname); continue; }
+
+    let cvText = null, parsed = null;
+    try {
+      const fileObj = await fhandle.getFile();
+      const extracted = await CvParser.extractTextFromFile(fileObj);
+      if (extracted && !extracted.startsWith("[CV_PARSE_ERROR")){
+        cvText = extracted;
+        parsed = CvParser.parseCandidateDocument(cvText);
+      }
+    } catch (e){ /* unreadable — still becomes a profile, named from the file */ }
+
+    const parsedEmail = parsed && parsed.email ? String(parsed.email).trim().toLowerCase() : null;
+    const parsedName = parsed && looksLikePersonName(parsed.full_name) ? parsed.full_name.trim() : null;
+    const fileName = nameFromCvFilename(fname);
+    const docRecord = (isCv) => ({
+      filename: fname, type: isCv ? "cv" : "supporting", uploaded_at: nowIso(),
+      raw_text: isCv ? cvText : null,
+      storage_mode: "folder", stored_locally: true, saved_filename: fname, saved_candidate_folder: ".",
+      source: "folder_import",
+    });
+
+    // Same person already on the Roster (matched by email, or by full name)?
+    // Attach this file to them — e.g. a portfolio or a newer CV — rather than
+    // creating a second profile.
+    const match = (parsedEmail && byEmail.get(parsedEmail)) || (parsedName && byName.get(parsedName.toLowerCase())) || null;
+    if (match){
+      try {
+        match.documents = match.documents || [];
+        match.documents.push(docRecord(false));
+        match.date_updated = nowIso();
+        await Store.set("candidates", match.id, match);
+        await auditLog("candidate", match.id, "updated", getIdentity(), `Attached “${fname}” from the connected Documents folder (same ${parsedEmail && byEmail.get(parsedEmail) === match ? "email address" : "name"}).`);
+        attached++;
+        handledFiles.push(fname);
+        knownRootFiles.add(fname.toLowerCase());
+      } catch (e){
+        errors++;
+        errorDetails.push({ folder: fname, reason: `Couldn't attach this file to ${match.full_name} — ${(e && e.message) || "unknown error"}.` });
+      }
+      continue;
+    }
+
+    const fullName = parsedName || fileName || `Unnamed — check name (${fname})`;
+    const candidate = {
+      full_name: fullName,
+      email: parsedEmail, phone: (parsed && parsed.phone) || null,
+      current_location: null, province: null, willing_to_relocate: null,
+      current_title: (parsed && parsed.employment && parsed.employment[0] && parsed.employment[0].title) || null,
+      current_employer: (parsed && parsed.employment && parsed.employment[0] && parsed.employment[0].employer) || null,
+      industry: null, years_experience: null,
+      highest_qualification: (parsed && parsed.qualifications && parsed.qualifications[0] && parsed.qualifications[0].qualification) || null,
+      availability: null, notice_period: null, current_ctc: null, salary_expectation: null,
+      status: "active", source: "folder_import", date_added: nowIso(), date_updated: nowIso(),
+      qualifications: [], employment: [], skills: [], registrations: [], notes: [], documents: [docRecord(true)],
+      locations: [], source_history: [{ source: "folder_import", event: "first_added", detail: `Imported from the CV file “${fname}” in the connected Documents folder`, at: nowIso() }],
+    };
+    if (parsed) ApplicationProcessor.insertParsedChildren(candidate, parsed, false);
+    candidate.cv_profile = CvProfileBuilder.build(candidate, cvText || "");
+    const id = newId("c");
+    try {
+      await Store.set("candidates", id, candidate);
+      candidate.id = id;
+      await recomputeForCandidate(id);
+      await auditLog("candidate", id, "created", getIdentity(), `Imported “${candidate.full_name}” from the CV file “${fname}” in the connected Documents folder.`);
+      if (cvText) await classifyCandidateIntoPools(candidate, cvText);
+      created++;
+      importedNames.push(candidate.full_name);
+      handledFiles.push(fname);
+      knownRootFiles.add(fname.toLowerCase());
+      if (parsedEmail) byEmail.set(parsedEmail, candidate);
+      if (looksLikePersonName(candidate.full_name)) byName.set(candidate.full_name.toLowerCase(), candidate);
+    } catch (e){
+      errors++;
+      errorDetails.push({ folder: fname, reason: `Read the CV OK, but couldn't save the candidate — ${(e && e.message) || (e && e.name) || "unknown error"}. Likely a Firestore connection issue — check you're still signed in and online, then try again.` });
+    }
+  }
+
+  return { created, attached, skippedExisting, skippedDeleted, noReadableFile, otherFiles, errors, importedNames, errorDetails, handledFolders, handledFiles };
+}
+
+/** True for file types the CV reader can open. */
+function isCvLikeFilename(name){ return /\.(pdf|docx?|rtf|odt|txt)$/i.test(String(name || "")); }
+
+const NOT_A_NAME_WORDS = new Set(("curriculum vitae resume cv profile personal details information general summary objective contact " +
+  "engineer developer architect analyst manager technologist administrator administration consultant specialist officer " +
+  "software senior junior lead project operations business systems data net java android azure devops cloud " +
+  "updated update copy final new draft portfolio brochure revised rev of the and for at to in on page").split(" "));
+
+/** Does this look like a real person's name (2–4 words, letters only, no
+    CV headings like "General Information" or job titles like "Software
+    Engineer")? */
+function looksLikePersonName(name){
+  const t = String(name || "").trim();
+  if (!t || t.length > 60) return false;
+  const words = t.split(/\s+/);
+  if (words.length < 2 || words.length > 4) return false;
+  for (const w of words){
+    if (!/^[A-Za-zÀ-ÿ'’-]+\.?$/.test(w)) return false;
+    if (NOT_A_NAME_WORDS.has(w.toLowerCase().replace(/[.'’]/g, ""))) return false;
+  }
+  return true;
+}
+
+/** Best-effort candidate name from a CV's filename, e.g.
+    "Curriculum+Vitae+of+Prince+Ndhlela.pdf" → "Prince Ndhlela",
+    "CV_MARCO DU TOIT.pdf" → "Marco Du Toit". Returns null when the
+    filename doesn't contain a usable name (e.g. "UpdatedCV.docx"). */
+function nameFromCvFilename(fname){
+  let t = String(fname || "").replace(/\.[^.]+$/, "");
+  t = t.replace(/\[[^\]]*\]|\([^)]*\)/g, " ");           // [2019-11-08], (1)
+  t = t.replace(/([a-z])([A-Z])/g, "$1 $2");                 // CornelSchoombee → Cornel Schoombee
+  t = t.replace(/[+_.,&-]+/g, " ");
+  // Take the first unbroken run of name-like words: skip junk before the
+  // name ("2023 CV of …"), stop at the first junk word after it ("… Senior
+  // Architect CV"). Single-letter initials are skipped.
+  const isJunk = (w) => !/^[A-Za-zÀ-ÿ'’]+$/.test(w) || NOT_A_NAME_WORDS.has(w.toLowerCase())
+    || /^(professional|bim|swd|contract|dev|ops|indeed|renier|perssol|architecture|mar|nov|dec|jan|feb|apr|may|jun|jul|aug|sep|oct|december|november|august|march|september|october|january|february|april|june|july)$/i.test(w);
+  const words = [];
+  for (const raw of t.split(/\s+/)){
+    const w = raw.replace(/['’]s$/i, "");
+    if (!w) continue;
+    if (isJunk(w)){ if (words.length) break; continue; }
+    if (w.length === 1) continue;
+    words.push(w);
+  }
+  if (words.length < 2) return null;
+  const pick = words.slice(0, 4).map(w => w[0].toUpperCase() + w.slice(1).toLowerCase()).join(" ");
+  return looksLikePersonName(pick) ? pick : null;
 }
 
 /** Every lower-cased folder name a candidate's documents could live under. */
@@ -7295,15 +7448,16 @@ async function runFolderImport(){
   FolderAutoImport.setBusy(true);
   try {
     const result = await importCandidatesFromDocumentFolder();
-    FolderAutoImport.markSeen(result.handledFolders || []);
+    FolderAutoImport.markSeen((result.handledFolders || []).concat((result.handledFiles || []).map(f => "file:" + f)));
     FolderAutoImport.recordRun(result);
     const parts = [];
     if (result.created) parts.push(`${result.created} new candidate${result.created === 1 ? "" : "s"} imported`);
+    if (result.attached) parts.push(`${result.attached} file${result.attached === 1 ? "" : "s"} attached to someone already on the Roster (same email or name)`);
     if (result.skippedExisting) parts.push(`${result.skippedExisting} already on the Roster (skipped)`);
     if (result.skippedDeleted) parts.push(`${result.skippedDeleted} previously deleted from the Roster (skipped — add them manually if you want them back)`);
     if (result.noReadableFile) parts.push(`${result.noReadableFile} empty folder${result.noReadableFile === 1 ? "" : "s"} skipped`);
     if (result.errors) parts.push(`${result.errors} couldn't be read`);
-    let summary = parts.length ? parts.join(" · ") : "No subfolders found in that location.";
+    let summary = parts.length ? parts.join(" · ") : "No CVs or candidate subfolders found in that location.";
     if (result.errorDetails && result.errorDetails.length){
       const detailLines = result.errorDetails.map(d => `• “${d.folder}” — ${d.reason}`).join("\n");
       summary += `\n\nWhat went wrong:\n${detailLines}`;
@@ -7374,10 +7528,15 @@ const FolderAutoImport = (() => {
     render();
   }
 
-  async function listSubfolders(seen){
+  async function listNewEntries(seen){
     const root = DocumentStorage.getRoot();
     const names = [];
+    const files = [];
     for await (const [name, handle] of root.entries()){
+      if (handle.kind === "file"){
+        if (!seen.has("file:" + name) && isCvLikeFilename(name)) files.push(name);
+        continue;
+      }
       if (handle.kind !== "directory" || seen.has(name)) continue;
       // Skip folders with no files in them yet — no point reading the
       // Roster for those; they're picked up once a CV lands in them.
@@ -7386,7 +7545,7 @@ const FolderAutoImport = (() => {
       catch (e){ hasFile = true; /* let the import report the problem */ }
       if (hasFile) names.push(name);
     }
-    return names;
+    return { folders: names, files };
   }
 
   async function check(){
@@ -7400,10 +7559,10 @@ const FolderAutoImport = (() => {
         if (perm !== "granted"){ await DocumentStorage.restoreRootFolder(); return; }
       }
       const seen = loadSeen();
-      const unseen = (await listSubfolders(seen));
-      if (!unseen.length){ recordRun({ created: 0 }); return; }
-      const result = await importCandidatesFromDocumentFolder({ onlyFolders: new Set(unseen) });
-      markSeen(result.handledFolders || []);
+      const fresh = await listNewEntries(seen);
+      if (!fresh.folders.length && !fresh.files.length){ recordRun({ created: 0 }); return; }
+      const result = await importCandidatesFromDocumentFolder({ only: { folders: new Set(fresh.folders), files: new Set(fresh.files) } });
+      markSeen((result.handledFolders || []).concat((result.handledFiles || []).map(f => "file:" + f)));
       recordRun(result);
       if (result.errors) lastError = `${result.errors} folder${result.errors === 1 ? "" : "s"} couldn't be read — use Settings → Import for details`;
       if (result.created){
