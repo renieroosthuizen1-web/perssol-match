@@ -101,6 +101,9 @@
   .sidebar .foot{ padding:14px 20px; border-top:1px solid var(--line); font-size:11.5px; color:var(--ink-faint); }
   .sidebar .foot .who{ color:var(--ink); font-weight:600; cursor:pointer; }
   .sidebar .foot .who:hover{ text-decoration:underline; }
+  .sidebar .foot .auto-import{ margin-top:10px; line-height:1.45; }
+  .sidebar .foot .auto-import a{ font-size:11.5px; }
+  .sidebar .foot .auto-import .warn{ color:#b45309; font-weight:600; }
 
   main.content{ margin-left:var(--sidebar-w); flex:1; min-width:0; padding:28px 34px 70px; max-width:1360px; }
   .page-head{ display:flex; align-items:flex-start; justify-content:space-between; gap:16px; margin-bottom:22px; flex-wrap:wrap; }
@@ -284,6 +287,7 @@
       Signed in as<br/><span class="who" id="auth-email-label">—</span>
       <div style="margin-top:6px;"><a href="#" onclick="handleSignOut(event)" style="font-size:11.5px;">Sign out</a></div>
       <div style="margin-top:10px;">Working as<br/><span class="who" id="who-label" onclick="promptIdentity()">—</span></div>
+      <div class="auto-import" id="auto-import-status"></div>
     </div>
   </aside>
   <main class="content" id="content">
@@ -6159,6 +6163,16 @@ async function deleteCandidates(candidateIds){
   // Finally, delete the candidate records themselves.
   await Promise.all(toDelete.map(c => Store.delete("candidates", c.id)));
 
+  // Their folders stay on disk (documents are never deleted), so remember
+  // those folder names — otherwise the automatic folder import would
+  // simply add the person straight back to the Roster on its next check.
+  try {
+    const ignore = (await Store.get("meta", "folder_import_ignore")) || { folders: [] };
+    const set = new Set(ignore.folders || []);
+    for (const c of toDelete) for (const k of candidateFolderKeys(c)) set.add(k);
+    await Store.set("meta", "folder_import_ignore", { folders: Array.from(set), updated_at: nowIso() });
+  } catch (e){ /* best effort */ }
+
   for (const c of toDelete){
     await auditLog("candidate", c.id, "deleted", getIdentity(), `Deleted “${c.full_name}” from the Roster (${matchesToDelete.filter(m => m.candidate_id === c.id).length} match score(s) and ${appsToDelete.filter(a => a.candidate_id === c.id).length} pipeline application(s) removed with them).`);
   }
@@ -7070,11 +7084,19 @@ function renderStorageStatusBlock(){
         <hr style="border:none;border-top:1px solid var(--line);margin:14px 0;"/>
         <p class="dek" style="margin-bottom:8px;">Already had candidate folders in here before connecting? Each subfolder is treated as one candidate — anyone not already on the Roster gets added, with their CV read automatically if one's inside.</p>
         <button class="btn" id="import-folder-btn" onclick="runFolderImport()">Import candidates from this folder</button>
-        <div id="import-folder-status" class="dek" style="margin-top:8px;"></div>`;
+        <div id="import-folder-status" class="dek" style="margin-top:8px;"></div>
+        <hr style="border:none;border-top:1px solid var(--line);margin:14px 0;"/>
+        <label style="display:flex;gap:8px;align-items:flex-start;font-size:13px;cursor:pointer;">
+          <input type="checkbox" ${FolderAutoImport.isEnabled() ? "checked" : ""} onchange="FolderAutoImport.setEnabled(this.checked)" style="margin-top:3px;"/>
+          <span><strong>Automatically import new candidate folders</strong><br/>
+          <span class="dek">Checks this folder when Perssol Match opens and every 5 minutes while it's open. Any new subfolder becomes a Roster candidate, with the CV inside read automatically — no upload needed. People already on the Roster, or deleted from it, are skipped. This setting applies to this browser only.</span></span>
+        </label>
+        <div id="auto-import-settings-status" class="dek" style="margin-top:8px;"></div>`;
     }
     if (st === "needs_permission"){
       return `
         <p style="font-size:13px;margin-bottom:10px;">Previously connected to <strong>${escapeHtml(DocumentStorage.rootName() || "a folder")}</strong> — this browser needs a click to confirm access again (this happens after closing and reopening the browser, or restarting your computer — nothing is lost, your documents are exactly where you left them).</p>
+        <p class="dek" style="margin-bottom:10px;">Automatic import of new candidate folders is paused until you reconnect. Tip: if Chrome offers <strong>"Allow on every visit"</strong> when you click Reconnect, choose it and you won't be asked again.</p>
         <button class="btn primary" onclick="reconnectStorageFolder()">Reconnect folder</button>`;
     }
     return `
@@ -7086,6 +7108,7 @@ function renderStorageStatusBlock(){
 async function refreshStorageStatusBlock(){
   const el = document.getElementById("storage-status-block");
   if (el) el.innerHTML = renderStorageStatusBlock();
+  FolderAutoImport.render();
 }
 async function chooseStorageFolder(){
   const result = await DocumentStorage.chooseRootFolder();
@@ -7094,6 +7117,7 @@ async function chooseStorageFolder(){
     await refreshStorageStatusBlock();
     const wantsImport = window.confirm(`Connected to "${result.name}".\n\nIf this folder already has candidate subfolders in it, Perssol Match can scan it now and add anyone not already on the Roster — reading their CV automatically where one's found.\n\nImport existing candidates from this folder now?`);
     if (wantsImport) await runFolderImport();
+    FolderAutoImport.start();
     return;
   }
   else if (result.reason === "cancelled"){ /* recruiter just closed the picker — nothing to say */ }
@@ -7105,7 +7129,7 @@ async function chooseStorageFolder(){
 async function changeStorageFolder(){ await chooseStorageFolder(); }
 async function reconnectStorageFolder(){
   const result = await DocumentStorage.reconnect();
-  if (result.ok) toast("Reconnected — documents are available again.");
+  if (result.ok){ toast("Reconnected — documents are available again."); FolderAutoImport.start(); }
   else if (result.reason === "security") toast("This browser blocked folder access from this page. Try opening Perssol Match in its own full browser tab in Chrome or Edge.", "bad");
   else toast("Couldn't reconnect to that folder — try Choose Folder instead.", "bad");
   await refreshStorageStatusBlock();
@@ -7113,6 +7137,7 @@ async function reconnectStorageFolder(){
 async function disconnectStorage(){
   if (!window.confirm("Disconnect this folder? Your CVs and documents stay exactly where they are on this computer — this only removes this browser's link to them. You (or a colleague) can reconnect the same folder any time from here.")) return;
   DocumentStorage.disconnect();
+  try { localStorage.removeItem("perssol_auto_import_seen"); } catch (e){ /* ignore */ }
   toast("Folder disconnected.");
   await refreshStorageStatusBlock();
 }
@@ -7133,21 +7158,41 @@ async function disconnectStorage(){
     Folders whose name matches an existing candidate are left untouched
     — this only ever adds new profiles, it never overwrites or merges
     into one that's already on file. */
-async function importCandidatesFromDocumentFolder(){
+async function importCandidatesFromDocumentFolder(opts){
   const root = DocumentStorage.getRoot();
-  if (!root) return { created: 0, skippedExisting: 0, noReadableFile: 0, errors: 0, importedNames: [] };
+  const onlyFolders = opts && opts.onlyFolders ? opts.onlyFolders : null; // Set of folder names, or null = every folder
+  if (!root) return { created: 0, skippedExisting: 0, skippedDeleted: 0, noReadableFile: 0, errors: 0, importedNames: [], errorDetails: [], handledFolders: [] };
 
+  // A folder counts as "already on the Roster" if it matches a candidate's
+  // name, the folder the ATS itself files their documents in, or the folder
+  // they were originally imported from (whose name can differ from the name
+  // read off their CV). Candidates deleted from the Roster are remembered
+  // too, so their leftover folders aren't imported straight back.
   const existingCandidates = await Store.list("candidates");
-  const existingNames = new Set(existingCandidates.map(c => (c.full_name || "").trim().toLowerCase()));
+  const existingKeys = new Set();
+  const existingEmails = new Set();
+  for (const c of existingCandidates){
+    for (const k of candidateFolderKeys(c)) existingKeys.add(k);
+    if (c.email) existingEmails.add(String(c.email).trim().toLowerCase());
+  }
+  let deletedKeys = new Set();
+  try {
+    const ignore = await Store.get("meta", "folder_import_ignore");
+    deletedKeys = new Set(((ignore && ignore.folders) || []).map(k => String(k).toLowerCase()));
+  } catch (e){ /* no ignore list yet */ }
 
-  let created = 0, skippedExisting = 0, noReadableFile = 0, errors = 0;
+  let created = 0, skippedExisting = 0, skippedDeleted = 0, noReadableFile = 0, errors = 0;
   const importedNames = [];
   const errorDetails = []; // { folder, reason } — so failures are diagnosable, not just a count
+  const handledFolders = []; // folders that are now dealt with for good (imported, or already on file)
 
   for await (const [entryName, entryHandle] of root.entries()){
     if (entryHandle.kind !== "directory") continue; // ignore stray files sitting at the root itself
     const folderName = entryName;
-    if (existingNames.has(folderName.trim().toLowerCase())){ skippedExisting++; continue; }
+    if (onlyFolders && !onlyFolders.has(folderName)) continue;
+    const folderKey = folderName.trim().toLowerCase();
+    if (existingKeys.has(folderKey)){ skippedExisting++; handledFolders.push(folderName); continue; }
+    if (deletedKeys.has(folderKey)){ skippedDeleted++; handledFolders.push(folderName); continue; }
 
     const files = [];
     try {
@@ -7174,6 +7219,10 @@ async function importCandidatesFromDocumentFolder(){
         parsed = CvParser.parseCandidateDocument(cvText);
       }
     } catch (e){ /* unreadable file — still import the folder as a profile, just without CV-derived fields */ }
+
+    // Same person already on the Roster under a different folder/name?
+    const parsedEmail = parsed && parsed.email ? String(parsed.email).trim().toLowerCase() : null;
+    if (parsedEmail && existingEmails.has(parsedEmail)){ skippedExisting++; handledFolders.push(folderName); continue; }
 
     const candidate = {
       full_name: (parsed && parsed.full_name) || folderName,
@@ -7209,24 +7258,49 @@ async function importCandidatesFromDocumentFolder(){
       if (cvText) await classifyCandidateIntoPools(candidate, cvText);
       created++;
       importedNames.push(candidate.full_name);
+      handledFolders.push(folderName);
+      existingKeys.add(folderKey);
+      for (const k of candidateFolderKeys(candidate)) existingKeys.add(k);
+      if (parsedEmail) existingEmails.add(parsedEmail);
     } catch (e){
       errors++;
       errorDetails.push({ folder: folderName, reason: `Read the folder OK, but couldn't save the candidate — ${(e && e.message) || (e && e.name) || "unknown error"}. Likely a Firestore connection issue — check you're still signed in and online, then try again.` });
     }
   }
-  return { created, skippedExisting, noReadableFile, errors, importedNames, errorDetails };
+  return { created, skippedExisting, skippedDeleted, noReadableFile, errors, importedNames, errorDetails, handledFolders };
 }
+
+/** Every lower-cased folder name a candidate's documents could live under. */
+function candidateFolderKeys(c){
+  const keys = new Set();
+  const add = (v) => {
+    if (!v) return;
+    const t = String(v).trim();
+    if (!t) return;
+    keys.add(t.toLowerCase());
+    try { keys.add(DocumentStorage.sanitizeName(t).toLowerCase()); } catch (e){ /* ignore */ }
+  };
+  add(c && c.full_name);
+  for (const d of (c && c.documents) || []) add(d && d.saved_candidate_folder);
+  return keys;
+}
+
 async function runFolderImport(){
   if (!DocumentStorage.isConnected()){ toast("Connect a folder first.", "bad"); return; }
+  if (FolderAutoImport.isBusy()){ toast("Already checking the folder — give it a moment."); return; }
   const btn = document.getElementById("import-folder-btn");
   const statusEl = document.getElementById("import-folder-status");
   if (btn) btn.disabled = true;
   if (statusEl) statusEl.textContent = "Scanning the folder for candidates…";
+  FolderAutoImport.setBusy(true);
   try {
     const result = await importCandidatesFromDocumentFolder();
+    FolderAutoImport.markSeen(result.handledFolders || []);
+    FolderAutoImport.recordRun(result);
     const parts = [];
     if (result.created) parts.push(`${result.created} new candidate${result.created === 1 ? "" : "s"} imported`);
     if (result.skippedExisting) parts.push(`${result.skippedExisting} already on the Roster (skipped)`);
+    if (result.skippedDeleted) parts.push(`${result.skippedDeleted} previously deleted from the Roster (skipped — add them manually if you want them back)`);
     if (result.noReadableFile) parts.push(`${result.noReadableFile} empty folder${result.noReadableFile === 1 ? "" : "s"} skipped`);
     if (result.errors) parts.push(`${result.errors} couldn't be read`);
     let summary = parts.length ? parts.join(" · ") : "No subfolders found in that location.";
@@ -7242,9 +7316,173 @@ async function runFolderImport(){
     if (statusEl) statusEl.textContent = "Something went wrong scanning that folder. Please try again.";
     toast("Couldn't import from that folder.", "bad");
   } finally {
+    FolderAutoImport.setBusy(false);
     if (btn) btn.disabled = false;
   }
 }
+
+/* ---------------------------------------------------------------------
+   Automatic folder import — keeps the Roster in step with the connected
+   Documents folder without anyone clicking "Import". Checks once when
+   Perssol Match opens, every 5 minutes while it stays open, and whenever
+   the tab comes back into view after a while away.
+
+   Each check first lists the folder's subfolder names only (cheap, no
+   database reads). Folders already dealt with on an earlier check are
+   remembered in this browser, so a check normally finds nothing new and
+   costs nothing. Only when a new subfolder appears does it read the
+   Roster and run the normal import for just those new folders.
+
+   Empty folders aren't remembered, so a folder created first and filled
+   with a CV a few minutes later is still picked up on a later check.
+   Browsers only allow folder access after a real click, so if the
+   browser asks for permission again (after a restart, say), checks pause
+   and the sidebar shows a Reconnect link until someone clicks it.
+   --------------------------------------------------------------------- */
+const FolderAutoImport = (() => {
+  const INTERVAL_MS = 5 * 60 * 1000;
+  const LS_ENABLED = "perssol_auto_import_enabled";
+  const LS_SEEN = "perssol_auto_import_seen";
+  let busy = false, timer = null, started = false;
+  let lastRunAt = null, lastCreated = 0, createdThisSession = 0, lastError = null;
+
+  function isEnabled(){ try { return localStorage.getItem(LS_ENABLED) !== "off"; } catch (e){ return true; } }
+  function isBusy(){ return busy; }
+  function setBusy(v){ busy = !!v; render(); }
+
+  function loadSeen(){
+    try {
+      const raw = JSON.parse(localStorage.getItem(LS_SEEN) || "null");
+      if (raw && raw.root === DocumentStorage.rootName() && Array.isArray(raw.names)) return new Set(raw.names);
+    } catch (e){ /* ignore */ }
+    return new Set();
+  }
+  function saveSeen(set){
+    try { localStorage.setItem(LS_SEEN, JSON.stringify({ root: DocumentStorage.rootName(), names: Array.from(set) })); } catch (e){ /* ignore */ }
+  }
+  function markSeen(names){
+    if (!names || !names.length) return;
+    const seen = loadSeen();
+    for (const n of names) seen.add(n);
+    saveSeen(seen);
+  }
+  function recordRun(result){
+    lastRunAt = new Date();
+    lastError = null;
+    lastCreated = (result && result.created) || 0;
+    createdThisSession += lastCreated;
+    render();
+  }
+
+  async function listSubfolders(seen){
+    const root = DocumentStorage.getRoot();
+    const names = [];
+    for await (const [name, handle] of root.entries()){
+      if (handle.kind !== "directory" || seen.has(name)) continue;
+      // Skip folders with no files in them yet — no point reading the
+      // Roster for those; they're picked up once a CV lands in them.
+      let hasFile = false;
+      try { for await (const [, h] of handle.entries()){ if (h.kind === "file"){ hasFile = true; break; } } }
+      catch (e){ hasFile = true; /* let the import report the problem */ }
+      if (hasFile) names.push(name);
+    }
+    return names;
+  }
+
+  async function check(){
+    if (!isEnabled() || busy || !DocumentStorage.isConnected()) { render(); return; }
+    busy = true; render();
+    try {
+      // Confirm the browser still grants access before touching the folder.
+      const root = DocumentStorage.getRoot();
+      if (root && root.queryPermission){
+        const perm = await root.queryPermission({ mode: "readwrite" });
+        if (perm !== "granted"){ await DocumentStorage.restoreRootFolder(); return; }
+      }
+      const seen = loadSeen();
+      const unseen = (await listSubfolders(seen));
+      if (!unseen.length){ recordRun({ created: 0 }); return; }
+      const result = await importCandidatesFromDocumentFolder({ onlyFolders: new Set(unseen) });
+      markSeen(result.handledFolders || []);
+      recordRun(result);
+      if (result.errors) lastError = `${result.errors} folder${result.errors === 1 ? "" : "s"} couldn't be read — use Settings → Import for details`;
+      if (result.created){
+        toast(`Auto-import: ${result.created} new candidate${result.created === 1 ? "" : "s"} added from the Documents folder.`);
+        refreshVisibleRoster();
+      }
+    } catch (e){
+      console.error("Auto-import check failed", e);
+      lastRunAt = new Date();
+      lastError = "Last check failed — it will try again shortly";
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
+  /** Re-draws the Roster or Dashboard if that's what's on screen, but never
+      while someone is typing (so a search box or form isn't wiped). */
+  function refreshVisibleRoster(){
+    const h = location.hash || "";
+    const onList = h === "" || h === "#/" || h === "#/dashboard" || h === "#/candidates";
+    const a = document.activeElement;
+    const typing = a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.tagName === "SELECT" || a.isContentEditable);
+    if (onList && !typing && typeof router === "function") router();
+  }
+
+  function onVisible(){
+    if (document.visibilityState !== "visible") return;
+    if (!lastRunAt || (Date.now() - lastRunAt.getTime()) >= INTERVAL_MS) check();
+  }
+
+  function start(){
+    if (!started){
+      started = true;
+      document.addEventListener("visibilitychange", onVisible);
+    }
+    if (timer) clearInterval(timer);
+    timer = setInterval(() => { if (document.visibilityState === "visible") check(); }, INTERVAL_MS);
+    check();
+  }
+
+  function setEnabled(on){
+    try { localStorage.setItem(LS_ENABLED, on ? "on" : "off"); } catch (e){ /* ignore */ }
+    if (on){ toast("Auto-import switched on — checking the folder now."); start(); }
+    else { if (timer) clearInterval(timer); timer = null; toast("Auto-import switched off."); render(); }
+  }
+
+  function fmtTime(d){ return d ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : ""; }
+
+  function statusText(){
+    const st = DocumentStorage.status();
+    if (!DocumentStorage.supported || st === "unsupported" || st === "not_set") return null;
+    if (st === "needs_permission") return { warn: true, text: "CV folder needs reconnecting — auto-import paused.", action: "reconnect" };
+    if (!isEnabled()) return { text: "Auto-import is off.", action: null };
+    if (busy) return { text: "Auto-import: checking the folder…", action: null };
+    if (lastError) return { warn: true, text: `Auto-import: ${lastError}.`, action: "check" };
+    if (!lastRunAt) return { text: "Auto-import on.", action: "check" };
+    const extra = createdThisSession ? ` · ${createdThisSession} added since opening` : "";
+    return { text: `Auto-import on · last checked ${fmtTime(lastRunAt)}${extra}`, action: "check" };
+  }
+
+  function render(){
+    const info = statusText();
+    const side = document.getElementById("auto-import-status");
+    if (side){
+      if (!info) side.innerHTML = "";
+      else {
+        const link = info.action === "reconnect"
+          ? ` <a href="#" onclick="event.preventDefault(); reconnectStorageFolder();">Reconnect</a>`
+          : info.action === "check" ? ` <a href="#" onclick="event.preventDefault(); FolderAutoImport.check();">Check now</a>` : "";
+        side.innerHTML = `<span class="${info.warn ? "warn" : ""}">${escapeHtml(info.text)}</span>${link}`;
+      }
+    }
+    const settings = document.getElementById("auto-import-settings-status");
+    if (settings) settings.textContent = info ? info.text : "";
+  }
+
+  return { start, check, render, isEnabled, setEnabled, isBusy, setBusy, markSeen, recordRun };
+})();
 
 const BACKUP_COLLECTIONS = ["vacancies", "candidates", "applications", "matches", "clients", "talent_pools", "application_emails", "meta", "linkedin_import_batches"];
 async function buildBackupPayload(){
@@ -7637,6 +7875,7 @@ async function boot(){
   try { await DocumentStorage.restoreRootFolder(); } catch (e){ /* best effort — Settings shows Choose Folder either way */ }
   window.addEventListener("hashchange", router);
   await router();
+  try { FolderAutoImport.render(); if (DocumentStorage.isConnected()) FolderAutoImport.start(); } catch (e){ console.error(e); }
 }
 /** Loads the Perssol demo/sample dataset — an explicit action from
     Settings, never automatic, so a brand-new production database never
